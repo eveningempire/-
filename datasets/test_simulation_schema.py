@@ -27,6 +27,17 @@ def simulation_csv(count=120):
 
 
 class SimulationColumnTests(SimpleTestCase):
+    def test_recorder_time_with_unit_is_not_a_parameter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'recorder.csv'
+            path.write_text('t(s),pressure\n-2,10\n-1,11\n0,12\n', encoding='utf-8')
+            report = inspect_file(path)
+            self.assertEqual(report['time_column'], 't(s)')
+            self.assertEqual(report['numeric_parameter_columns'], ['pressure'])
+            matrix, signals, times = _matrix(list(__import__('csv').DictReader(path.open())))
+            self.assertEqual(signals, ['pressure'])
+            self.assertEqual(times.tolist(), [-2, -1, 0])
+
     def test_timestamp_and_truth_label_are_excluded_from_models(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'fc0_t15_P.csv'

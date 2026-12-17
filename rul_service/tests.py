@@ -145,7 +145,7 @@ class SimulationRulInputTests(TestCase):
     def test_unregistered_raw_is_not_guessed_from_name(self):
         self.derived()
         raw = self.dataset('raw', ['Time,S1'] + [f'{index / 2},1' for index in range(129)])
-        response = self.post(dataset_id=raw.pk, algorithm='health_main_ensemble', component_id='1')
+        response = self.post(dataset_id=raw.pk, algorithm='health_main_ensemble', component_id='1', input_mode='strict')
         self.assertEqual(response.status_code, 400)
         self.assertIn('同次仿真', response.json()['message'])
 
@@ -199,3 +199,139 @@ class SimulationRulInputTests(TestCase):
                                      component_id='1', threshold=threshold)
                 self.assertEqual(response.status_code, 400)
                 self.assertIn('有限数值', response.json()['message'])
+
+
+class GenericRulInputTests(TestCase):
+    setUp = SimulationRulInputTests.setUp
+    dataset = SimulationRulInputTests.dataset
+    post = SimulationRulInputTests.post
+
+    def merged(self, rows):
+        dataset = self.dataset('merged-recorders', rows)
+        dataset.batch_role = 'merged'
+        dataset.batch_info = {'gap_value_count': 10, 'signals': {'x': {}, 'y': {}}}
+        dataset.save()
+        return dataset
+
+    def test_merged_gaps_use_each_signals_observations_and_reset_filter(self):
+        dataset = self.merged(['Time,x,y,FaultFlag,RUL'] +
+                              [f'{i-40},{10 if i<20 else ""},{"" if i<20 else 30},1,0'
+                               for i in range(40)])
+        result = self.post(dataset_id=dataset.pk).json()
+        self.assertEqual(result['status'], 'success', result)
+        source = result['hi_source']
+        self.assertEqual(source['gap_policy'], 'per_signal_observed_segments')
+        self.assertEqual(source['input_signals'], ['x', 'y'])
+        self.assertEqual(source['missing_value_count'], 40)
+        self.assertEqual(source['observed_parameter_counts'], [1]*40)
+        self.assertEqual(source['per_signal_baselines']['y']['time_start'], -20)
+        self.assertEqual(source['trend_start_index'], 20)
+        self.assertEqual(source['trend_time_range'], [-20, -1])
+        self.assertEqual(result['hi_sequence'], [1.]*40)
+        self.assertEqual(result['fitted'][:20], [None]*20)
+        self.assertIsNone(result['rul_value'])
+
+    def test_short_latest_coverage_returns_trend_without_invented_rul(self):
+        dataset = self.merged(['Time,x,y'] + [f'{i},10,{30 if i<39 else ""}' for i in range(40)])
+        result = self.post(dataset_id=dataset.pk).json()
+        self.assertEqual(result['status'], 'success', result)
+        self.assertEqual(result['hi_source']['trend_sample_count'], 1)
+        self.assertIsNone(result['rul_value'])
+        self.assertIn('不足3个', result['estimate_unavailable_reason'])
+        self.assertFalse(result['forecast'])
+        self.assertEqual(result['current_hi'], 1.)
+
+    def test_sparse_smoothing_does_not_use_values_across_missing_segment(self):
+        dataset = self.merged(['Time,x,y'] +
+                              [f'{i},{10 if i<10 else "" if i<20 else 100},20' for i in range(40)])
+        result = self.post(dataset_id=dataset.pk).json()
+        self.assertEqual(result['status'], 'success', result)
+        self.assertLess(result['hi_sequence'][20], .01)
+        self.assertEqual(result['hi_source']['observed_parameter_counts'][15], 1)
+
+    def test_all_unobserved_rows_are_excluded_without_extending_time(self):
+        dataset = self.merged(['Time,x,y'] +
+                              [f'{i},{10 if i<20 else ""},{20 if i<20 else ""}' for i in range(40)])
+        result = self.post(dataset_id=dataset.pk).json()
+        self.assertEqual(result['status'], 'success', result)
+        self.assertEqual(result['hi_times'][-1], 19)
+        self.assertEqual(result['hi_source']['excluded_unobserved_rows'], 20)
+
+    def test_merged_infinity_invalid_text_and_stale_data_remain_errors(self):
+        for bad in ('inf', 'bad-text'):
+            dataset = self.merged(['Time,x,y'] + [f'{i},{bad if i==10 else 10},20' for i in range(40)])
+            self.assertEqual(self.post(dataset_id=dataset.pk).status_code, 400)
+        dataset.batch_info['stale'] = True
+        dataset.save()
+        self.assertIn('重新合并', self.post(dataset_id=dataset.pk).json()['message'])
+
+    def test_single_parameter_negative_time_runs_without_component_mapping(self):
+        dataset = self.dataset('pressure', ['t(s),pressure(MPa),FaultFlag'] +
+                               [f'{i-60},{10 + max(i-20, 0)*.003},1' for i in range(100)])
+        result = self.post(dataset_id=dataset.pk).json()
+        self.assertEqual(result['status'], 'success', result)
+        self.assertEqual(result['prediction_mode'], 'generic_trend')
+        self.assertFalse(result['trained_model_used'])
+        self.assertEqual(result['hi_times'][0], -60)
+        self.assertEqual(result['hi_source']['input_signals'], ['pressure(MPa)'])
+        self.assertEqual(result['unit'], 's')
+        self.assertNotIn('ensemble_rul', result)
+
+    def test_constant_parameter_has_no_invented_failure_time(self):
+        dataset = self.dataset('stable', ['Time,temperature'] + [f'{i-80},25' for i in range(80)])
+        result = self.post(dataset_id=dataset.pk).json()
+        self.assertEqual(result['status'], 'success', result)
+        self.assertIsNone(result['rul_value'])
+        self.assertEqual(result['current_hi'], 1)
+
+    def test_translation_of_time_and_truth_labels_do_not_change_prediction(self):
+        a = self.dataset('a', ['t(s),x,y,FaultFlag,RUL'] +
+                         [f'{i-60},{2+i*.001},{30+i*.02},0,100' for i in range(80)])
+        b = self.dataset('b', ['t(s),x,y,FaultFlag,RUL'] +
+                         [f'{i+100},{2+i*.001},{30+i*.02},1,0' for i in range(80)])
+        left, right = self.post(dataset_id=a.pk).json(), self.post(dataset_id=b.pk).json()
+        self.assertEqual(left['hi_sequence'], right['hi_sequence'])
+        self.assertEqual(left['rul_value'], right['rul_value'])
+        self.assertEqual(left['hi_source']['input_signals'], ['x', 'y'])
+
+    def test_raw_whitespace_txt_runs_and_preserves_millisecond_units(self):
+        dataset = Dataset(name='recorder', source='offline')
+        text = 't(ms) pressure(MPa)\n' + ''.join(f'{i*100-5000} {10+i*.001}\n' for i in range(100))
+        dataset.file.save('recorder.txt', ContentFile(text.encode()), save=True)
+        response = self.post(dataset_id=dataset.pk)
+        self.assertEqual(response.status_code, 200, response.content)
+        result = response.json()
+        self.assertEqual(result['hi_source']['time_origin'], -5)
+        self.assertEqual(result['hi_source']['time_scale_to_seconds'], .001)
+
+    def test_gbk_temperature_export_runs_through_upload_and_prediction(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from datasets.batch_processing import normalize_text_upload
+        text = 't(s) temperature(℃)\n' + ''.join(f'{i-30} {20+i*.01}\n' for i in range(60))
+        normalized, name = normalize_text_upload(SimpleUploadedFile('temperature.txt', text.encode('gbk')))
+        dataset = Dataset(name='temperature', source='offline')
+        dataset.file.save(name, normalized, save=True)
+        response = self.post(dataset_id=dataset.pk)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['hi_source']['input_signals'], ['temperature(℃)'])
+
+    def test_duplicate_backwards_nan_and_missing_times_are_rejected(self):
+        for rows in ([f'{i//2},1' for i in range(20)],
+                     [f'{20-i},1' for i in range(20)],
+                     [f'{i},{"nan" if i==8 else 1}' for i in range(20)]):
+            dataset = self.dataset('invalid', ['Time,x'] + rows)
+            self.assertEqual(self.post(dataset_id=dataset.pk).status_code, 400)
+        dataset = self.dataset('no-time', ['x,y'] + ['1,2']*20)
+        self.assertEqual(self.post(dataset_id=dataset.pk).status_code, 400)
+
+    def test_batch_generic_success_and_bad_file_are_isolated(self):
+        a = self.dataset('a', ['Time,x'] + [f'{i-40},5' for i in range(30)])
+        b = self.dataset('b', ['Time,x,y'] + [f'{i+100},1,2' for i in range(30)])
+        bad = self.dataset('bad', ['Time,x', '0,1'])
+        result = self.post(dataset_ids=[a.pk, b.pk, bad.pk]).json()
+        self.assertEqual((result['success'], result['failed']), (2, 1))
+        self.assertEqual([r['dataset_id'] for r in result['results']], [a.pk,b.pk,bad.pk])
+
+    def test_strict_mode_still_rejects_unmapped_raw_parameters(self):
+        dataset = self.dataset('raw', ['Time,x'] + [f'{i},1' for i in range(60)])
+        self.assertEqual(self.post(dataset_id=dataset.pk, input_mode='strict').status_code, 400)

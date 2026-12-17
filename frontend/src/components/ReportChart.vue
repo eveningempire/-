@@ -1,11 +1,11 @@
 <template>
-  <div class="report-chart">
+  <div class="report-chart" @click.stop>
     <div class="chart-actions">
       <span>滚轮缩放 · 拖动底部滑块查看区间 · 悬停查看数值</span>
       <div><el-button size="small" text @click="resetZoom">重置视图</el-button><el-button size="small" type="primary" plain @click="expanded = true">放大查看</el-button></div>
     </div>
     <div ref="host" class="chart-host" :style="{ height: `${height}px` }" />
-    <el-dialog v-model="expanded" title="图表详情" width="min(1400px, 96vw)" top="3vh" append-to-body @opened="openExpanded" @closed="closeExpanded">
+    <el-dialog v-model="expanded" :title="title || '图表详情'" width="min(1400px, 96vw)" top="3vh" append-to-body @opened="openExpanded" @closed="closeExpanded">
       <div ref="expandedHost" class="expanded-host" />
       <template #footer><el-button @click="expanded = false">关闭</el-button></template>
     </el-dialog>
@@ -16,10 +16,10 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import * as echarts from 'echarts'
 
-const props = defineProps({ option: { type: Object, default: () => ({}) }, height: { type: Number, default: 390 } })
+const props = defineProps({ option: { type: Object, default: () => ({}) }, height: { type: Number, default: 390 }, title: { type: String, default: '' }, preserveZoom: { type: Boolean, default: false } })
 const emit = defineEmits(['click'])
 const host = ref(null), expandedHost = ref(null), expanded = ref(false)
-let chart, largeChart, observer, largeObserver
+let chart, largeChart, observer, largeObserver, visibilityObserver, inView = false
 const displayOption = computed(() => {
   const source = props.option || {}
   const hasAxis = Boolean(source.xAxis && source.yAxis)
@@ -27,9 +27,10 @@ const displayOption = computed(() => {
   return {
     ...source,
     animation: false,
+    textStyle: { fontSize: 14, ...(source.textStyle || {}) },
     backgroundColor: '#fff',
     color: source.color || ['#2878c7', '#1b9e83', '#d18a25', '#9262b5', '#d45c67', '#498fbd', '#657895'],
-    tooltip: { trigger: hasAxis ? 'axis' : 'item', axisPointer: { type: 'cross', snap: false }, confine: true, ...(source.tooltip || {}) },
+    tooltip: { trigger: hasAxis ? 'axis' : 'item', axisPointer: { type: 'cross', snap: false }, confine: true, textStyle: { fontSize: 15 }, ...(source.tooltip || {}) },
     grid: hasAxis ? { left: 64, right: 35, top: source.legend ? 56 : 32, bottom: zoom.length ? 100 : 55, containLabel: true, ...(source.grid || {}) } : source.grid,
     dataZoom: zoom,
     toolbox: hasAxis ? { right: 14, top: 8, feature: { dataZoom: { yAxisIndex: 'none' }, restore: {}, saveAsImage: { title: '保存图片' } } } : source.toolbox,
@@ -45,15 +46,30 @@ function openExpanded() {
   largeObserver.observe(expandedHost.value)
 }
 function closeExpanded() { largeObserver?.disconnect(); largeChart?.dispose(); largeChart = null }
-onMounted(() => {
+function mountChart() {
+  if (chart) return
   chart = echarts.init(host.value)
   chart.setOption(displayOption.value, true)
   chart.on('click', params => emit('click', params))
   observer = new ResizeObserver(() => chart?.resize())
   observer.observe(host.value)
+}
+onMounted(() => {
+  if (!globalThis.IntersectionObserver) { inView = true; mountChart(); return }
+  visibilityObserver = new IntersectionObserver(entries => {
+    inView = entries[0].isIntersecting
+    if (inView) { mountChart(); updateChart(chart, displayOption.value); chart.resize() }
+  }, { rootMargin: '200px' })
+  visibilityObserver.observe(host.value)
 })
-watch(displayOption, value => { chart?.setOption(value, true); largeChart?.setOption(value, true) }, { deep: true })
-onBeforeUnmount(() => { observer?.disconnect(); chart?.dispose(); closeExpanded() })
+function updateChart(target, value) {
+  if (!target) return
+  const zoom = props.preserveZoom ? target.getOption().dataZoom : null
+  const option = zoom?.length ? { ...value, dataZoom: value.dataZoom.map((item, index) => ({ ...item, start: zoom[index]?.start ?? 0, end: zoom[index]?.end ?? 100 })) } : value
+  target.setOption(option, { notMerge: true, lazyUpdate: true })
+}
+watch(displayOption, value => { if (inView) updateChart(chart, value); updateChart(largeChart, value) })
+onBeforeUnmount(() => { visibilityObserver?.disconnect(); observer?.disconnect(); chart?.dispose(); closeExpanded() })
 </script>
 
 <style scoped>

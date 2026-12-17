@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 from django.conf import settings
@@ -19,12 +20,12 @@ def simulation_runtime_path():
 
 def read_config():
     path = config_path()
-    return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    return json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
 
 
 def read_simulation_config():
     path = simulation_runtime_path()
-    return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    return json.loads(path.read_text(encoding='utf-8-sig')) if path.is_file() else {}
 
 
 def allow_newer_model():
@@ -90,8 +91,11 @@ def engine_status():
             lines = [line.strip() for line in arch_file.read_text(encoding='utf-8').splitlines() if line.strip()]
             if len(lines) >= 2:
                 actual_root = str(Path(lines[1]).resolve().parent.parent)
-    except (ImportError, OSError, RuntimeError) as exc:
-        problems.append(f'MATLAB Engine 不可用: {exc}')
+    except Exception as exc:
+        # Engine copied from another machine can fail with EnvironmentError,
+        # ValueError or implementation-specific exceptions during import.
+        engine = None
+        problems.append(f'MATLAB Engine 不可用: {exc}。请停止平台，双击项目根目录 repair_matlab_engine.bat 离线修复，然后重启。')
     root = selected or actual_root or (found[0]['root'] if len(found) == 1 else None)
     release = release_at(root) if root else None
     if selected and not (Path(selected) / 'bin' / 'matlab.exe').is_file():
@@ -111,15 +115,23 @@ def engine_status():
     return {'matlab_engine': engine is not None, 'matlab_root': root, 'engine_root': actual_root,
             'matlab_release': release, 'installations': found, 'problems': problems,
             'compatibility_warning': compatibility_warning,
-            'setup_hint': '页面检测的是当前 Django 服务使用的 Python 环境。请将所选 MATLAB 目录下 extern/engines/python 安装到该环境；仅填写安装目录不会自动安装 Engine。',
+            'setup_hint': '先保存本机 MATLAB 根目录，再停止平台并双击 repair_matlab_engine.bat。修复工具使用本机文件并备份原配置；成功后重启。目录保存和 Engine 可用是两个独立检查。',
             'engine_setup_directory': str(Path(root) / 'extern' / 'engines' / 'python') if root else None,
+            'python_executable': sys.executable, 'python_version': sys.version.split()[0],
+            'repair_command': 'repair_matlab_engine.bat',
             'engine_python': str(Path(engine.__file__).resolve()) if engine is not None and getattr(engine, '__file__', None) else None}
 
 
 def save_root(root):
     if not isinstance(root, str) or not root.strip():
         raise ValueError('请输入 MATLAB 安装根目录，例如 C:\\Program Files\\MATLAB\\R2023a')
-    path = Path(root.strip().strip('"')).resolve()
+    path = Path(root.strip().strip('"').strip("'")).resolve()
+    if path.name.lower() == 'matlab.exe':
+        path = path.parent
+    if path.name.lower() == 'bin':
+        path = path.parent
+    elif path.name.lower() == 'win64' and path.parent.name.lower() == 'bin':
+        path = path.parent.parent
     if not (path / 'bin' / 'matlab.exe').is_file():
         raise ValueError('该目录没有 bin/matlab.exe，请选择当前电脑的 MATLAB 安装根目录')
     target = config_path()

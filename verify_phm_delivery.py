@@ -49,9 +49,21 @@ def verify(root, assets_only=False):
             try:
                 with sqlite3.connect(database) as connection:
                     files = connection.execute('SELECT file FROM datasets_dataset').fetchall()
+                    columns = {item[1] for item in connection.execute('PRAGMA table_info(datasets_dataset)')}
+                    manifests = connection.execute('SELECT id, batch_info FROM datasets_dataset').fetchall() if 'batch_info' in columns else []
                 for (filename,) in files:
                     if filename and not (root / 'media' / filename).is_file():
                         errors.append('Dataset file missing: media/' + filename)
+                media = (root / 'media').resolve()
+                for dataset_id, manifest in manifests:
+                    try:
+                        for source in json.loads(manifest or '{}').get('sources', []):
+                            filename = source.get('file', '')
+                            path = (media / filename).resolve()
+                            if not filename or media not in path.parents or not path.is_file():
+                                errors.append(f'Batch {dataset_id} nested source missing or invalid: {filename}')
+                    except (ValueError, TypeError, AttributeError) as exc:
+                        errors.append(f'Batch {dataset_id} manifest invalid: {exc}')
             except sqlite3.Error as exc:
                 errors.append('Database not initialized; run manage.py migrate: ' + str(exc))
         if not errors:

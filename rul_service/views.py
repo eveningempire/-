@@ -79,9 +79,36 @@ def predict(request):
             from datasets.models import Dataset
             from .inputs import prepare
             dataset=Dataset.objects.select_related('structure_node').get(pk=body["dataset_id"])
-            prepared=prepare(dataset, component_id, asset_dir)
+            prepared=prepare(dataset, component_id, asset_dir, input_mode=body.get('input_mode', 'auto'))
             values=prepared['values']
-        if algorithm == 'health_main_ensemble':
+        generic = prepared is not None and prepared['source']['method'] == 'generic_relative'
+        if generic and algorithm in {'health_main_ensemble', 'hi_linear'}:
+            start = prepared['source'].get('trend_start_index', 0)
+            horizon = int(body.get('horizon', 100))
+            if not 1 <= horizon <= 10000:
+                raise ValueError('预测范围为 1 到 10000 个样本间隔。')
+            if len(values)-start >= 3:
+                result=estimate(values[start:], horizon, threshold, times=prepared['times'][start:])
+                result['fitted'] = [None]*start + result['fitted']
+            else:
+                result = {'status': 'success', 'development_only': True, 'rul_value': None,
+                          'confidence_interval': None, 'current_hi': values[-1], 'slope_per_window': None,
+                          'fitted': [None]*len(values), 'forecast': [], 'forecast_times': [],
+                          'threshold': threshold, 'r_squared': None, 'unit': 's', 'unit_label': '秒 (s)',
+                          'degradation_trend': '有效连续区间不足',
+                          'estimate_unavailable_reason': '最新测点覆盖一致的连续区间不足3个有效HI样本；已返回趋势，不跨缺测段或测点覆盖变化外推。'}
+            result.update(hi_sequence=values, hi_times=prepared['times'])
+            result.update({'algorithm': '通用参数相对HI趋势预测', 'requested_algorithm': algorithm,
+                           'prediction_mode': 'generic_trend', 'hi_source': prepared['source'],
+                           'model_mode': 'relative_hi_trend', 'trained_model_used': False,
+                           'threshold_used_by_model': True, 'sequence_length': None,
+                           'assumptions': [prepared['source']['assumption']],
+                           'limitation': '按原始参数相对初始参考段的偏离构建HI，再估计达到阈值的时间。未使用固定部件集成模型；工况切换也可能导致HI下降。结果为趋势参考，不是经过真实失效标签标定的剩余寿命。'})
+            if result['rul_value'] is None:
+                result['conclusion'] = result.get('estimate_unavailable_reason') or '当前相对HI没有稳定下降趋势，暂不能给出有限剩余时间；已返回健康趋势。'
+            elif result['rul_value'] == 0:
+                result['conclusion'] = '当前相对HI已低于设定阈值；这表示相对参考段偏离较大，不能据此认定部件失效或寿命耗尽。'
+        elif algorithm == 'health_main_ensemble':
             if not asset_dir.is_dir():
                 raise ValueError(f'没有部件 {component_id} 的训练模型,可选 1 到 15')
             if dataset is not None:
@@ -91,6 +118,7 @@ def predict(request):
                 raise ValueError('训练模型推理需要选择至少 51 个 HI 窗口的 HI 或 P 参数数据集')
             generated = prepared['source']['method'] == 'trained_pca'
             result.update({'status':'success','unit':'s','unit_label':'秒 (s)','development_only':generated,
+                           'prediction_mode':'trained_ensemble','trained_model_used':True,
                            'threshold':threshold,'threshold_used_by_model':False,
                            'confidence_interval':None,
                            'limitation':'采用交付 health-main 集成模型;RUL 标签由仿真失效时刻减 Time 构建,单位为秒。新仿真数据的真实寿命精度尚未标定。' +
@@ -104,7 +132,9 @@ def predict(request):
             raise ValueError('不支持的算法')
         result["dataset_id"]=body.get("dataset_id")
         result['component_id']=component_id
-        result.setdefault('data_quality', {'sample_count': len(values), 'minimum_samples': 51 if algorithm == 'health_main_ensemble' else 3, 'status': 'valid' if len(values) >= (51 if algorithm == 'health_main_ensemble' else 3) else 'insufficient'})
+        result['input_mode'] = body.get('input_mode', 'auto')
+        minimum = 51 if algorithm == 'health_main_ensemble' and not generic else 3
+        result.setdefault('data_quality', {'sample_count': len(values), 'minimum_samples': minimum, 'status': 'valid' if len(values) >= minimum else 'insufficient'})
         return JsonResponse(result)
     except Exception as exc:
         return JsonResponse({"status":"error","message":str(exc)},status=400)

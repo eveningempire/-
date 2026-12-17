@@ -52,6 +52,12 @@ try {
         & $Py (Join-Path $Root 'verify_phm_runtime.py')
         if ($LASTEXITCODE -ne 0) { throw 'Python 运行环境检查未通过。' }
     }
+    if (Test-Path -LiteralPath (Join-Path $Root 'configure_matlab_engine.py')) {
+        & $Py (Join-Path $Root 'configure_matlab_engine.py')
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host 'MATLAB Engine 自动配置未通过；离线分析仍可用，请查看 logs\matlab-engine-setup.log。' -ForegroundColor Yellow
+        }
+    }
     & $Py manage.py check
     if ($LASTEXITCODE -ne 0) { throw 'Django 系统检查失败。' }
     & $Py manage.py migrate --noinput

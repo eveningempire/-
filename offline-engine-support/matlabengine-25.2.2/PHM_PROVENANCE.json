@@ -1,0 +1,8 @@
+{
+  "source_url": "https://files.pythonhosted.org/packages/ff/80/20ea22fc5483b14c7136231b3d71d01510a8bdb57c2a4fb1dad334013701/matlabengine-25.2.2.tar.gz",
+  "source_sha256": "c7c92cb402628bf289ac3c53630d1c5a42544da8ce423dc2f423cc375ac95be8",
+  "vendor_version": "25.2.2",
+  "matlab_release": "R2025b",
+  "license_file": "LICENSE.txt",
+  "modified_source_files": []
+}

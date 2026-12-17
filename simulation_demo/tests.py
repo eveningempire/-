@@ -110,6 +110,36 @@ class SimulinkWorkflowTests(TestCase):
         self.assertNotIn('data', data)
         self.assertTrue(data['can_submit'])
 
+    @patch('simulation_demo.views.runtime_status', side_effect=ValueError('invalid engine architecture'))
+    def test_catalog_keeps_matlab_failure_in_json(self, runtime):
+        response = self.client.get('/api/v1/simulation-demo/sample/?mode=realtime')
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['runtime']['available'])
+        self.assertIn('invalid engine architecture', response.json()['runtime']['error'])
+
+    @patch('simulation_demo.views.runtime_status', side_effect=ValueError('broken Engine'))
+    def test_matlab_directory_is_saved_even_if_engine_check_fails(self, runtime):
+        with tempfile.TemporaryDirectory() as directory, override_settings(BASE_DIR=Path(directory)):
+            root = Path(directory) / 'MATLAB'
+            (root / 'bin').mkdir(parents=True)
+            (root / 'bin' / 'matlab.exe').touch()
+            response = self.client.post('/api/v1/simulation-demo/matlab/configure/',
+                                        data=json.dumps({'matlab_root': str(root / 'bin')}),
+                                        content_type='application/json')
+            self.assertEqual(response.status_code, 200)
+            data = response.json()
+            self.assertTrue(data['ok'])
+            self.assertEqual(data['runtime']['matlab_root'], str(root.resolve()))
+            self.assertFalse(data['runtime']['available'])
+            saved = json.loads((Path(directory) / 'config' / 'matlab_runtime.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved['matlab_root'], str(root.resolve()))
+
+    def test_matlab_configure_rejects_non_object_json(self):
+        response = self.client.post('/api/v1/simulation-demo/matlab/configure/',
+                                    data='[]', content_type='application/json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('JSON', response.json()['error'])
+
     def test_invalid_parameters_create_no_task(self):
         for extra in ({'fault_mode': '泄漏'}, {'subsystem': '电源'}, {'injection_time': -1},
                       {'injection_time': 100}, {'end_time': 481}, {'end_time': float('nan')},

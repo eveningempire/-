@@ -12,8 +12,11 @@ from .plugin_registry import list_algorithms, validate_parameters
 
 
 class AlgorithmCatalogTests(SimpleTestCase):
-    def test_diagnosis_example_is_not_registered(self):
-        keys = {item['key'] for item in list_algorithms('diagnosis')[0]}
+    def test_builtin_diagnosis_catalog_without_local_plugins(self):
+        # Locally installed plugins are user data and may include the example.
+        # Verify the built-in catalog independently of this workstation.
+        with tempfile.TemporaryDirectory() as folder, patch('algorithm_integration.plugin_registry.PLUGIN_ROOT', Path(folder)):
+            keys = {item['key'] for item in list_algorithms('diagnosis')[0]}
         self.assertNotIn('example_pressure', keys)
         self.assertTrue({'hier14', 'msfg_teams_rt', 'pca_iforest'}.issubset(keys))
 

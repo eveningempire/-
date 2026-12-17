@@ -69,11 +69,10 @@ def import_algorithm(request):
 def _run_builtin(record, dataset, parameters):
     key = record["key"]
     if key in {"hier14", "msfg_teams_rt", "pca_iforest"}:
-        from fault_diagnosis.views import _quality_for_csv, _run_algorithm, _standardize_result
-        from fault_diagnosis.msfg_teams_pvalues import resolve_p_values_path
-        if not dataset.file.name.lower().endswith(".csv"):
+        from fault_diagnosis.views import diagnose
+        if key != 'hier14' and not dataset.file.name.lower().endswith(".csv"):
             raise ValueError("故障诊断算法只接受 CSV 数据集")
-        return _standardize_result(_run_algorithm(key, dataset.file.path, dataset=dataset), _quality_for_csv(resolve_p_values_path(Path(dataset.file.path), dataset) if key == "msfg_teams_rt" else dataset.file.path))
+        return diagnose(key, dataset.file.path, dataset, parameters)
     if key in {"cdpca_ga", "ae_gmm", "gcn_rbd"}:
         if not dataset.file.name.lower().endswith(".csv"):
             raise ValueError("健康评估算法只接受 CSV 数据集")
@@ -114,7 +113,12 @@ def _run_one(record, dataset_id, parameters):
             from datasets.batch_processing import inspect_file
             result = _standardize_result(result, inspect_file(dataset.file.path))
     else:
-        result = _run_builtin(record, dataset, validate_parameters(record["parameters"], parameters))
+        if record['key'] == 'hier14':
+            from fault_diagnosis.input_adapter import config
+            validated = config(parameters)
+        else:
+            validated = validate_parameters(record["parameters"], parameters)
+        result = _run_builtin(record, dataset, validated)
     json.dumps(result, allow_nan=False)
     return {"dataset_id": dataset.pk, "algorithm": record["key"], "category": record["category"], "status": "success", "result": result}
 

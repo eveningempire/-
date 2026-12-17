@@ -40,18 +40,14 @@ FAULT_GROUPS = {
 
 def proxy_status():
     try:
-        path = services.ARCHIVE
-        with zipfile.ZipFile(path) as archive:
-            baseline = next((name for name in archive.namelist()
-                             if name.endswith("/baseline/fc0.csv")), None)
-        if not baseline:
-            raise ValueError("仿真数据包中缺少正常基线 fc0.csv")
+        baseline, _ = _baseline_members()
         return {"backend": "python_proxy", "available": True,
                 "baseline": baseline, "source": "正常基线 CSV + Python 代理扰动",
                 "error": None}
     except (OSError, zipfile.BadZipFile, ValueError) as exc:
         return {"backend": "python_proxy", "available": False, "baseline": None,
-                "source": "正常基线 CSV + Python 代理扰动", "error": str(exc)}
+                "source": "正常基线 CSV + Python 代理扰动",
+                "error": f"正常基线数据不可用：{exc}。请检查 integrations/simulation_assets 下的 simulate_data_+1.zip 或 simulation_samples.zip；若使用两个拆分包，请将它们的内容完整解压到同一个项目目录。"}
 
 
 def _baseline_members():

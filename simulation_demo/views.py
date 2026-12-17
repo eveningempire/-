@@ -1,4 +1,5 @@
 import json
+import logging
 
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
@@ -10,6 +11,17 @@ from .simulink import fault_catalog, runtime_status, validate_parameters
 from .worker import enqueue_task
 from .project_archive import archive_status
 from .python_proxy import proxy_status
+
+logger = logging.getLogger(__name__)
+
+
+def _runtime_status():
+    try:
+        return runtime_status()
+    except Exception as exc:
+        logger.exception('MATLAB runtime check failed')
+        return {'backend': 'simulink', 'available': False,
+                'error': f'MATLAB 环境检查失败：{exc}。请检查本机配置或查看 logs/server.err.log。'}
 
 
 def _access(request, permission="view"):
@@ -39,7 +51,10 @@ def sample(request):
     denied = _access(request)
     if denied:
         return denied
-    return JsonResponse({"ok": True, "subsystems": fault_catalog(), "runtime": runtime_status(), "proxy": proxy_status(), "archive": archive_status(),
+    # Offline proxy generation must not import or inspect the optional Engine.
+    runtime = ({'backend': 'simulink', 'available': False, 'checked': False}
+               if request.GET.get('mode') == 'offline' else _runtime_status())
+    return JsonResponse({"ok": True, "subsystems": fault_catalog(), "runtime": runtime, "proxy": proxy_status(), "archive": archive_status(),
                          "limits": {"duration": 480, "flight_count_min": 0, "flight_count_max": 20},
                          "can_submit": has_permission(request.user, "submit_simulation")})
 
@@ -80,7 +95,7 @@ def workflow_generate(request, task_id):
     if task.status in ("queued", "running", "completed"):
         return JsonResponse({"ok": True, "task": _task(task)}, status=200 if task.status == "completed" else 202)
     runtime = (archive_status() if task.simulation_backend == "project_archive" else
-               proxy_status() if task.simulation_backend == "python_proxy" else runtime_status())
+               proxy_status() if task.simulation_backend == "python_proxy" else _runtime_status())
     if not runtime["available"]:
         task.status = "failed"
         task.current_stage = "runtime_unavailable"
@@ -159,7 +174,12 @@ def configure_matlab(request):
     try:
         from .matlab_runtime import save_root
         body = json.loads(request.body or '{}')
+        if not isinstance(body, dict):
+            raise ValueError('参数必须是 JSON 对象')
         save_root(body.get('matlab_root'))
-        return JsonResponse({'ok': True, 'runtime': runtime_status()})
+        runtime = _runtime_status()
+        from .matlab_runtime import read_config
+        runtime['matlab_root'] = read_config()['matlab_root']
+        return JsonResponse({'ok': True, 'runtime': runtime})
     except (ValueError, TypeError, OSError) as exc:
         return JsonResponse({'ok': False, 'error': str(exc)}, status=400)

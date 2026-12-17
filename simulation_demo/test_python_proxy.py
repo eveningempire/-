@@ -10,7 +10,7 @@ from django.test import TestCase, override_settings
 
 from datasets.models import Dataset
 from .models import FaultWorkflowTask
-from .python_proxy import run_task
+from .python_proxy import proxy_status, run_task
 
 
 class PythonProxyTests(TestCase):
@@ -48,3 +48,19 @@ class PythonProxyTests(TestCase):
         output = pd.read_csv(self.media_root / "simulink_runs" / str(task.id) / "scope_data.csv")
         self.assertEqual(output.FaultFlag.tolist(), [0, 0, 1, 1, 1, 0])
         self.assertNotEqual(output.loc[3, "FT"], 10)
+
+    def test_proxy_is_unavailable_when_paired_baseline_is_missing(self):
+        with zipfile.ZipFile(self.archive.new, 'w') as archive:
+            archive.writestr('simulate_data_+1/baseline/fc0.csv', 'Time,FT\n0,10\n')
+        status = proxy_status()
+        self.assertFalse(status['available'])
+        self.assertIn('P_values', status['error'])
+
+    @patch('simulation_demo.views.runtime_status', side_effect=AssertionError('offline must not check MATLAB'))
+    def test_offline_catalog_is_available_without_checking_matlab(self, runtime):
+        self.client.force_login(get_user_model().objects.create_user(username='proxy-admin', is_staff=True))
+        response = self.client.get('/api/v1/simulation-demo/sample/?mode=offline')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()['proxy']['available'])
+        self.assertFalse(response.json()['runtime']['checked'])
+        runtime.assert_not_called()

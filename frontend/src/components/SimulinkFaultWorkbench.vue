@@ -17,7 +17,7 @@
       <h2>本机 MATLAB 配置</h2>
       <p>项目模型按解压目录定位；MATLAB 安装目录从本机注册表、PATH 及配置中检测。页面检查的是当前 Django 服务使用的 Python 环境，Engine 必须安装在该环境中；支持导入不代表已验证模型求解成功。</p>
       <el-select v-if="runtime.installations?.length" v-model="matlabRoot" placeholder="选择本机 MATLAB"><el-option v-for="item in runtime.installations" :key="item.root" :value="item.root" :label="`${item.release || '版本未知'} · ${item.root}`" /></el-select>
-      <el-input v-model="matlabRoot" placeholder="本机 MATLAB 安装根目录，例如 C:\Program Files\MATLAB\R2023a" />
+      <el-input v-model="matlabRoot" placeholder="本机 MATLAB 安装根目录，例如 C:\Program Files\MATLAB\R2023a（也支持 bin 或 matlab.exe 路径）" />
       <el-button :loading="configuringMatlab" :disabled="!canSubmit" @click="configureMatlab">保存目录并检查</el-button>
       <p>{{ runtime.setup_hint }}</p>
       <p v-if="runtime.engine_setup_directory">Engine 安装源目录：{{ runtime.engine_setup_directory }}；仅检测到 MATLAB 时不会自动安装 Engine。</p>
@@ -104,13 +104,14 @@ import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { DocumentAdd, Download, Loading, Refresh, VideoPlay } from '@element-plus/icons-vue'
 import ReportChart from './ReportChart.vue'
+import { requestSimulation, loadSimulationCatalog } from '../utils/simulationApi.mjs'
 
 const props = defineProps({ mode: { type: String, default: 'offline' } })
 const options = ref({}), runtime = ref({ available: false }), canSubmit = ref(false)
-const archive = ref({ available: false, selections: [] })
+const proxy = ref({ available: false })
 const matlabRoot = ref(''), configuringMatlab = ref(false)
 const backend = props.mode === 'offline' ? 'python_proxy' : 'simulink'
-const currentRuntime = computed(() => props.mode === 'offline' ? archive.value : runtime.value)
+const currentRuntime = computed(() => props.mode === 'offline' ? proxy.value : runtime.value)
 const available = computed(() => currentRuntime.value.available)
 const form = ref({ name: '', subsystem: '动力', fault_mode: '泵气蚀', injection_time: 40, end_time: 480, flight_count: 0, severity: 0.5 })
 const task = ref(null), history = ref([]), saving = ref(false), starting = ref(false), pollError = ref('')
@@ -132,10 +133,8 @@ const chart = computed(() => ({
 }))
 watch(activeOutput, output => { signals.value = (output?.parameter_columns || []).slice(0, 2) })
 async function request(path, body) {
-  const response = await fetch(`/api/v1/simulation-demo/${path}`, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-  const result = await response.json()
-  if (!response.ok) { if (result.task) acceptTask(result.task); throw new Error(result.error || '请求失败') }
-  return result
+  try { return await requestSimulation(path, body) }
+  catch (error) { if (error.task) acceptTask(error.task); throw error }
 }
 function acceptTask(value) {
   task.value = value
@@ -145,14 +144,19 @@ function acceptTask(value) {
 function changeSubsystem() { form.value.fault_mode = options.value[form.value.subsystem]?.[1] || '无故障' }
 async function loadCatalog() {
   try {
-    const result = await request('sample/')
-    options.value = result.subsystems; runtime.value = props.mode === 'offline' ? result.proxy : result.runtime; archive.value = result.archive; canSubmit.value = result.can_submit
-    matlabRoot.value = result.runtime.matlab_root || ''
-  } catch (error) { ElMessage.error(error.message) }
+    const result = await loadSimulationCatalog(props.mode)
+    options.value = result.subsystems; runtime.value = result.runtime || {}; proxy.value = result.proxy || {}; canSubmit.value = result.can_submit
+    if (props.mode === 'offline') proxy.value = result.selectedRuntime
+    else runtime.value = result.selectedRuntime
+    matlabRoot.value = result.runtime?.matlab_root || ''
+  } catch (error) {
+    currentRuntime.value.available = false; currentRuntime.value.error = error.message
+    ElMessage.error(error.message)
+  }
 }
 async function configureMatlab() {
   configuringMatlab.value = true
-  try { const result = await request('matlab/configure/', { matlab_root: matlabRoot.value }); runtime.value = result.runtime; ElMessage.success('目录已保存，运行条件见上方检查结果') }
+  try { const result = await request('matlab/configure/', { matlab_root: matlabRoot.value }); runtime.value = result.runtime; matlabRoot.value = result.runtime.matlab_root || matlabRoot.value; ElMessage.success('目录已保存，运行条件见上方检查结果') }
   catch (error) { ElMessage.error(error.message) }
   finally { configuringMatlab.value = false }
 }

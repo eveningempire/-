@@ -103,10 +103,17 @@ def _ensure_dataset_events():
     manifest = _manifest_records(str(manifest_path), manifest_path.stat().st_mtime_ns) if manifest_path.is_file() else {}
     registered = {event.diagnosis.get('source_key'): event for event in FaultEvent.objects.all()}
     for dataset in Dataset.objects.exclude(file="").order_by("id"):
-        if dataset.component == "派生参数":
+        if dataset.component == "派生参数" or dataset.batch_role == 'member' or dataset.batch_info.get('stale'):
             continue
         source_key = f"dataset:{dataset.pk}"
         if source_key in registered:
+            if dataset.batch_role == 'merged':
+                event = registered[source_key]
+                event.name = dataset.name
+                event.start_time, event.end_time = dataset.batch_info['time_start'], dataset.batch_info['time_end']
+                event.diagnosis.update({'sample_count': dataset.batch_info['row_count'], 'batch_key': dataset.batch_key,
+                                        'batch_label': dataset.batch_label})
+                event.save(update_fields=['name', 'start_time', 'end_time', 'diagnosis'])
             entry = manifest.get(dataset.pk)
             event = registered[source_key]
             if entry and entry['file'] == dataset.file.name and not event.diagnosis.get('file_backed'):
@@ -184,9 +191,12 @@ def _number(value, name):
 
 def _csv_curve(event, start, end):
     dataset = get_object_or_404(Dataset, pk=event.diagnosis['dataset_id'])
+    from datasets.batches import input_path
+    if dataset.batch_info.get('stale'):
+        raise ValueError('批次原始文件已变化，请先重新合并')
     stride = max(1, math.ceil(event.diagnosis.get('sample_count', 0) / 2000))
     rows, count, last, previous = [], 0, None, None
-    with dataset.file.open('rb') as raw, io.TextIOWrapper(raw, encoding='utf-8-sig', newline='') as text:
+    with open(input_path(dataset, event.diagnosis.get('source_id')), 'rb') as raw, io.TextIOWrapper(raw, encoding='utf-8-sig', newline='') as text:
         reader = csv.DictReader(text)
         roles = column_roles(reader.fieldnames or [])
         time_field, label_field = roles['time_column'], roles['fault_flag_column']
@@ -202,10 +212,9 @@ def _csv_curve(event, start, end):
             for field in columns[1:]:
                 try:
                     value = float(row[field])
-                    if math.isfinite(value):
-                        sample[field] = value
+                    sample[field] = value if math.isfinite(value) else None
                 except (TypeError, ValueError):
-                    continue
+                    sample[field] = None
             boundary = previous is not None and label_field and previous.get(label_field) != sample.get(label_field)
             if boundary and (not rows or rows[-1] is not previous):
                 rows.append(previous)
@@ -226,7 +235,7 @@ def _curve(event, start, end):
                 if isinstance(sample.values.get("time"), (int, float)) and start <= sample.values["time"] <= end]
         columns = event.session.columns or (list(rows[0]) if rows else [])
         count, stride = len(rows), 1
-    series = {key: [[row["time"], row[key]] for row in rows if isinstance(row.get(key), (int, float))]
+    series = {key: [[row["time"], row.get(key)] for row in rows]
               for key in column_roles(columns)['parameter_columns']}
     return {"columns": columns, **column_roles(columns), "rows": rows, "series": series, "count": count, 'display_count': len(rows), 'sample_stride': stride}
 
@@ -242,9 +251,9 @@ def events(request):
         # Replay is deliberately limited to datasets registered in 数据管理.
         # This prevents bundled demo curves and realtime-only events from being
         # presented as project database replay sources.
-        dataset_ids = set(str(value) for value in Dataset.objects.exclude(component="派生参数").values_list("id", flat=True))
+        dataset_ids = {str(dataset.pk) for dataset in Dataset.objects.exclude(component="派生参数").exclude(batch_role='member') if not dataset.batch_info.get('stale')}
         query = FaultEvent.objects.select_related("session", "alarm").order_by("-created_at")
-        query = [event for event in query if str((event.diagnosis or {}).get("dataset_id")) in dataset_ids]
+        query = [event for event in query if str((event.diagnosis or {}).get("dataset_id")) in dataset_ids and not event.diagnosis.get('source_id')]
         if request.GET.get("session_id"):
             query = [event for event in query if str(event.session_id) == request.GET["session_id"]]
         results = [_event(x) for x in query]

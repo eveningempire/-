@@ -9,11 +9,10 @@ from __future__ import annotations
 
 import csv
 import io
-import re
 import json
 import math
 from collections import Counter
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -24,7 +23,7 @@ from .schema import column_roles
 # them in the common reader lets the upload API accept files exported by field
 # equipment without requiring a manual rename first.
 SUPPORTED_SUFFIXES = {".csv", ".txt", ".data", ".json", ".jsonl", ".ndjson", ".xlsx"}
-MAX_COLUMNS = 500
+MAX_COLUMNS = 2002
 SAMPLE_ROWS = 20
 
 
@@ -44,7 +43,11 @@ def normalize_text_upload(uploaded):
     raw = uploaded.read()
     if hasattr(uploaded, "seek"):
         uploaded.seek(0)
-    text = raw.decode("utf-8-sig")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Laboratory recorders commonly use GBK/GB18030 for unit headers (℃).
+        text = raw.decode('gb18030')
     sample = text[:8192]
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
@@ -52,13 +55,14 @@ def normalize_text_upload(uploaded):
         # Some flight recorders export whitespace-separated text without a
         # delimiter declaration. Convert runs of spaces to commas when the
         # first non-empty lines have a stable field count.
-        lines = [line.strip() for line in text.splitlines() if line.strip()][:5]
-        counts = [len(re.split(r"\s+", line)) for line in lines]
+        lines = list(islice((line.split() for line in io.StringIO(text) if line.strip()), 5))
+        counts = [len(line) for line in lines]
         if len(counts) >= 2 and len(set(counts)) == 1 and counts[0] > 1:
             output = io.StringIO(newline="")
             writer = csv.writer(output)
-            for line in text.splitlines():
-                if line.strip(): writer.writerow(re.split(r"\s+", line.strip()))
+            # str.split handles recorder whitespace in C. Avoid a regex and
+            # several Python string/list copies for every sample.
+            writer.writerows(line.split() for line in io.StringIO(text) if line.strip())
             normalized = ContentFile(output.getvalue().encode("utf-8-sig")); normalized.name = csv_name
             return normalized, csv_name
         dialect = csv.excel
@@ -205,9 +209,94 @@ def iter_rows(path: str | Path) -> tuple[list[str], Iterator[dict[str, Any]]]:
     raise ValueError(f"不支持的文件格式 {suffix or '(无扩展名)'}，支持 CSV、TXT、DATA、JSON、JSONL、XLSX")
 
 
-def inspect_file(path: str | Path, *, display_name: str | None = None) -> dict[str, Any]:
+def _numeric_csv_report(path: Path, display_name: str | None):
+    """Validate numeric CSVs in bounded C-parser chunks, with exact float parsing.
+
+    Mixed, missing, malformed and non-finite data use the general reader so its
+    detailed warning semantics remain unchanged. This is the common fast path
+    for normalized laboratory telemetry, not a reduced validation sample.
+    """
+    import numpy as np
+    import pandas as pd
+
+    with path.open('r', encoding='utf-8-sig', newline='') as handle:
+        try:
+            dialect = csv.Sniffer().sniff(handle.read(8192), delimiters=',;\t|')
+        except csv.Error:
+            dialect = csv.excel
+        handle.seek(0)
+        reader = csv.reader(handle, dialect=dialect)
+        columns = next(reader, [])
+        if (not columns or len(columns) > MAX_COLUMNS or len(columns) != len(set(columns))
+                or any(not column or column != column.strip() for column in columns)):
+            return None
+        sample = []
+        for row in reader:
+            if not row:
+                continue
+            if len(row) != len(columns):
+                return None
+            sample.append(dict(zip(columns, row)))
+            if len(sample) == SAMPLE_ROWS:
+                break
+    roles = column_roles(columns)
+    time_column, label_column = roles['time_column'], roles['fault_flag_column']
+    row_count = time_order_errors = label_errors = 0
+    time_start = time_end = first_fault_time = None
+    fault_counts = Counter()
+    try:
+        with pd.read_csv(path, encoding='utf-8-sig', dialect=dialect, dtype=float,
+                         keep_default_na=False, skip_blank_lines=False, float_precision='round_trip',
+                         chunksize=max(1000, 100000 // len(columns))) as chunks:
+            for frame in chunks:
+                if (list(frame.columns) != columns or not isinstance(frame.index, pd.RangeIndex)
+                        or not np.isfinite(frame.to_numpy()).all()):
+                    return None
+                row_count += len(frame)
+                times = frame[time_column].to_numpy() if time_column else None
+                if times is not None and len(times):
+                    time_order_errors += int(np.count_nonzero(np.diff(times) <= 0))
+                    if time_end is not None:
+                        time_order_errors += int(times[0] <= time_end)
+                    if time_start is None:
+                        time_start = float(times[0])
+                    time_end = float(times[-1])
+                if label_column:
+                    flags = frame[label_column].to_numpy()
+                    label_errors += int(np.count_nonzero(~np.isin(flags, [0, 1])))
+                    for flag in (0, 1):
+                        count = int(np.count_nonzero(flags == flag))
+                        if count:
+                            fault_counts[str(flag)] += count
+                    if first_fault_time is None and times is not None:
+                        indices = np.flatnonzero(flags == 1)
+                        if len(indices):
+                            first_fault_time = float(times[indices[0]])
+    except (ValueError, pd.errors.ParserError):
+        return None
+    if not row_count:
+        return None
+    quality = 'warning' if time_order_errors or label_errors else 'valid'
+    return {
+        'file_name': display_name or path.name, 'format': 'csv', 'size_bytes': path.stat().st_size,
+        'row_count': row_count, 'columns': columns, 'numeric_columns': columns, **roles,
+        'numeric_parameter_columns': roles['parameter_columns'],
+        'time_summary': {'start': time_start, 'end': time_end, 'non_increasing_count': time_order_errors},
+        'fault_label_summary': {'counts': dict(fault_counts), 'first_fault_time': first_fault_time, 'invalid_count': label_errors},
+        'missing_values': {}, 'invalid_values': {}, 'missing_value_count': 0, 'invalid_value_count': 0,
+        'quality_status': quality,
+        'quality_message': '可用于算法处理' if quality == 'valid' else '存在缺失、非数值字段、时间顺序或标签问题，请复核',
+        'inferred_metadata': _infer_metadata(display_name or path.name, columns), 'sample': sample,
+    }
+
+
+def inspect_file(path: str | Path, *, display_name: str | None = None, fast_numeric: bool = True) -> dict[str, Any]:
     """Return a bounded-memory quality and classification report."""
     file_path = Path(path)
+    if fast_numeric and file_path.suffix.lower() == '.csv':
+        report = _numeric_csv_report(file_path, display_name)
+        if report is not None:
+            return report
     columns, rows = iter_rows(file_path)
     roles = column_roles(columns)
     time_column, label_column = roles['time_column'], roles['fault_flag_column']

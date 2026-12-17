@@ -7,11 +7,6 @@ import json
 import math
 import os
 
-try:
-    import matlab.engine
-except (ImportError, OSError):  # MATLAB Engine is an optional runtime dependency.
-    matlab = None
-
 # 故障类型 -> Simulink Constant / Step 模块路径
 FAULT_MAP = {
     "泵气蚀": "rocket_sim/动力系统模块/F1",
@@ -259,8 +254,6 @@ def run_simulation(
     notify("starting_engine")
     own_engine = eng is None
     if own_engine:
-        if matlab is None:
-            raise RuntimeError("未安装 MATLAB Engine for Python；请在 MATLAB 对应 Python 环境安装 matlabengineforpython")
         from simulation_demo.matlab_runtime import start_engine
         eng = start_engine("-nodesktop -nosplash")
 
